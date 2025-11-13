@@ -1,0 +1,7 @@
+{
+  "name": "mobile-ci-template",
+  "integrations": {
+    "capacitor": {}
+  },
+  "type": "angular-standalone"
+}

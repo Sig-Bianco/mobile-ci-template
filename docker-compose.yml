@@ -1,0 +1,171 @@
+# docker-compose.yml
+# Usa duas imagens:
+# - Dockerfile.web      -> web-builder (Node/Ionic/Angular)
+# - Dockerfile.android  -> android-publisher (Java 21 + Android SDK + Fastlane)
+#
+# Estrutura esperada:
+# .
+# ├── Dockerfile.web
+# ├── Dockerfile.android
+# ├── entrypoint.sh
+# ├── docker-compose.yml
+# ├── package.json
+# ├── android/
+# │   ├── fastlane/
+# │   └── app/...
+
+x-web-build-args: &web_build_args { }
+# args extras pro Dockerfile.web se precisar
+
+x-android-build-args: &android_build_args
+  FASTLANE_VERSION: 2.221.0
+  ANDROID_COMPONENTS: >-
+    platform-tools
+    build-tools;34.0.0
+    platforms;android-34
+
+x-env-common: &env_common
+  FASTLANE_DONT_STORE_PASSWORD: "1"
+  GRADLE_USER_HOME: /home/android/.gradle
+  ANDROID_AVD_HOME: /home/android/.android/avd
+
+x-volumes-android: &volumes_android
+  - ./:/workspace:rw
+  - gradle-cache:/home/android/.gradle
+  - android-cache:/home/android/.android
+  - sdk-cache:/opt/android-sdk
+
+services:
+  # =========================
+  # WEB BUILDER (Ionic/Angular)
+  # =========================
+  web-builder:
+    platform: linux/amd64
+    build:
+      context: .
+      dockerfile: web.Dockerfile
+      args: *web_build_args
+    image: local/web-builder:node
+    working_dir: /workspace
+    volumes:
+      - ./:/workspace:rw                          # código da máquina host
+      - web-node-modules:/workspace/node_modules  # node_modules isolado
+      - web-npm-cache:/home/node/.npm             # cache do npm
+    env_file:
+      - .env.android   # opcional, não versionar
+    environment:
+      NODE_ENV: development
+    ports:
+      - "8100:8100"    # ionic serve
+      - "5173:5173"    # vite
+      - "35729:35729"  # live reload (se usado)
+    healthcheck:
+      test: [ "CMD-SHELL", "node -v >/dev/null 2>&1 || exit 1" ]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  # Dev server (Ionic/Vite)
+  ionic:
+    extends:
+      service: web-builder
+    command: >
+      bash -lc "
+        npm ci &&
+        (npm run ionic:serve ||
+         (command -v ionic >/dev/null 2>&1 && ionic serve --host=0.0.0.0 --port=8100 --external --no-open) ||
+         npm run dev -- --host --port=5173)
+      "
+    profiles: [ "ionic" ]
+
+  # Build web (gera www/ ou dist/)
+  web_build:
+    extends:
+      service: web-builder
+    command: >
+      bash -lc "
+        npm ci &&
+        npm run build
+      "
+    profiles: [ "web" ]
+
+  # =========================
+  # ANDROID PUBLISHER
+  # =========================
+  android-publisher:
+    platform: linux/amd64
+    build:
+      context: .
+      dockerfile: android.Dockerfile
+      args: *android_build_args
+    image: local/android-publisher:java21
+    working_dir: /workspace/android
+    env_file:
+      - .env.android   # opcional, não versionar
+    environment:
+      <<: *env_common
+      GOOGLE_APPLICATION_CREDENTIALS: /workspace/android/keys/play.json
+      SIGNING_STORE_FILE: /workspace/android/keys/release.jks
+      SIGNING_STORE_PASSWORD: ${SIGNING_STORE_PASSWORD:-}
+      SIGNING_KEY_ALIAS: ${SIGNING_KEY_ALIAS:-}
+      SIGNING_KEY_PASSWORD: ${SIGNING_KEY_PASSWORD:-}
+    volumes: *volumes_android
+    healthcheck:
+      test: [ "CMD-SHELL", "fastlane --version >/dev/null 2>&1 && sdkmanager --list >/dev/null 2>&1 || exit 1" ]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  # Sync Capacitor (usa artefato web gerado) -> roda no container WEB
+  cap_sync:
+    extends:
+      service: web-builder
+    working_dir: /workspace
+    command: >
+      bash -lc "
+        test -d www || test -d dist || (echo 'Artefato web não encontrado. Rode: docker compose --profile web run --rm web_build' && exit 1);
+        npx cap sync android
+      "
+    profiles: [ "android" ]
+
+  # Build Debug (APK)
+  android_debug:
+    extends:
+      service: android-publisher
+    command: bash -lc "fastlane android debug"
+    profiles: [ "android" ]
+
+  # Build Release (AAB)
+  android_release:
+    extends:
+      service: android-publisher
+    command: bash -lc "./gradlew bundleRelease"
+    profiles: [ "android" ]
+
+  # Fastlane Deploy (ex.: track internal)
+  android_deploy:
+    extends:
+      service: android-publisher
+    command: bash -lc "bundle install || true; fastlane android deploy"
+    profiles: [ "fastlane" ]
+
+  # ADB USB (opcional, só Linux host)
+  adb_usb:
+    extends:
+      service: android-publisher
+    privileged: true
+    volumes:
+      - /dev/bus/usb:/dev/bus/usb
+      - ./:/workspace:rw
+      - gradle-cache:/home/android/.gradle
+      - android-cache:/home/android/.android
+      - sdk-cache:/opt/android-sdk
+    command: bash -lc "adb start-server && adb devices && sleep infinity"
+    profiles: [ "adb-usb" ]
+
+volumes:
+  gradle-cache:
+  android-cache:
+  sdk-cache:
+  web-node-modules:
+  web-npm-cache:
